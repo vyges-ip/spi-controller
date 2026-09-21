@@ -3,7 +3,7 @@ upstream:
   type: "standalone"
   repo: https://github.com/vyges/spi-controller
   branch: main
-  commit: b8611d4bc7656e69db12595cca7bc9a1db3a3f48
+  commit: e702f7b72a9b76b14fa5f37dd97c49b1a30a26d2
 import:
   rtl:
     - path: "rtl"
@@ -15,5 +15,4 @@ import:
 license:
   spdx: Apache-2.0
   file: LICENSE
-
 metadata_locked: true
