@@ -3,7 +3,7 @@ upstream:
   type: "standalone"
   repo: https://github.com/vyges/spi-controller
   branch: main
-  commit: e702f7b72a9b76b14fa5f37dd97c49b1a30a26d2
+  commit: 9068f386b2f9b31518f118861469d64c31e7d51f
 import:
   rtl:
     - path: "rtl"
