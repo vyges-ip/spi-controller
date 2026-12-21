@@ -49,6 +49,9 @@ module spi_controller #(
 );
 
     // Internal signals
+    // MODE resets to mode 0 with DATA_WIDTH as its word width code (00 = 8, 01 = 16, 10 = 32).
+    localparam logic [31:0] MODE_RESET = (DATA_WIDTH == 32) ? 32'h8 : (DATA_WIDTH == 16) ? 32'h4 : 32'h0;
+
     logic [31:0] ctrl_reg;      // Control register
     logic [31:0] stat_reg;      // Status register
     logic [31:0] txdata_reg;    // TX data register
@@ -76,8 +79,7 @@ module spi_controller #(
     // SPI protocol signals
     logic        spi_busy;
     logic        spi_done;
-    logic [DATA_WIDTH-1:0] spi_tx_data;
-    logic [DATA_WIDTH-1:0] spi_rx_data;
+    logic [31:0] spi_rx_data;               // received word, right aligned
     logic        spi_data_valid;
     logic        spi_data_ready;
     
@@ -98,8 +100,6 @@ module spi_controller #(
     // Power management signals
     logic        power_down_mode;
     logic        clock_gated;
-    logic        spi_clk_gated;
-    logic        fifo_clk_gated;
     
     // Multi-slave support signals
     logic [3:0]  slave_select;
@@ -112,7 +112,7 @@ module spi_controller #(
             baud_reg <= 32'h0000000A;  // Default divider = 10
             fifo_reg <= 32'h00000010;  // Default FIFO depth = 16
             int_reg <= 32'h0;
-            mode_reg <= 32'h0;         // Default SPI mode 0
+            mode_reg <= MODE_RESET;    // SPI mode 0, word width from DATA_WIDTH
         end else begin
             if (psel_i && penable_i && pwrite_i) begin
                 case (paddr_i[7:0])
@@ -142,35 +142,32 @@ module spi_controller #(
     
     // APB Response Logic
     assign pready_o = 1'b1;  // Always ready for single-cycle transfers
-    assign pslverr_o = 1'b0; // No errors for valid addresses
+    // PSLVERR on an access outside the eight documented registers (word aligned, 0x00 to 0x1C).
+    wire   reg_mapped = (paddr_i[1:0] == 2'b00) && (paddr_i[7:0] <= 8'h1C);
+    assign pslverr_o  = psel_i && penable_i && !reg_mapped;
     
     // RX FIFO Read Logic
     assign rx_fifo_rd = psel_i && penable_i && !pwrite_i && (paddr_i[7:0] == 8'h0C);
     
-    // TX Data Register Write
-    always_ff @(posedge pclk_i or negedge presetn_i) begin
-        if (!presetn_i) begin
-            txdata_reg <= 32'h0;
-        end else begin
-            if (psel_i && penable_i && pwrite_i && (paddr_i[7:0] == 8'h08)) begin
-                txdata_reg <= pwdata_i;
-                tx_fifo_wr <= 1'b1;
-            end else begin
-                tx_fifo_wr <= 1'b0;
-            end
-        end
-    end
+    // TX Data Register Write: the word enters the TX FIFO in the access cycle that writes TXDATA, so
+    // STAT and the TX-empty interrupt see it as soon as the bus has accepted it.
+    assign tx_fifo_wr = psel_i && penable_i && pwrite_i && (paddr_i[7:0] == 8'h08);
+    assign txdata_reg = pwdata_i;
     
     // Status Register with enhanced functionality and error detection
+    // FIFO levels zero-extended to their 8-bit STAT fields.
+    logic [7:0] tx_level8, rx_level8;
+    assign tx_level8 = 8'(tx_fifo_level);
+    assign rx_level8 = 8'(rx_fifo_level);
     assign stat_reg = {
         8'h0,                    // Reserved
-        rx_fifo_level,           // RX FIFO level (bits 23:16)
-        tx_fifo_level,           // TX FIFO level (bits 15:8)
+        rx_level8,               // RX FIFO level (bits 23:16)
+        tx_level8,               // TX FIFO level (bits 15:8)
         1'b0,                    // Reserved (bit 7)
         spi_timeout,             // Timeout (bit 6)
-        rx_fifo_underflow,       // RX FIFO underflow (bit 5)
-        tx_fifo_overflow,        // TX FIFO overflow (bit 4)
-        1'b0,                    // Reserved (bit 3)
+        rx_udf_sticky,           // RX FIFO underflow (bit 5)
+        tx_ovf_sticky,           // TX FIFO overflow (bit 4)
+        cs_active,               // CS active: a word is in progress or a frame is held (bit 3)
         spi_busy,                // SPI busy (bit 2)
         rx_fifo_empty,           // RX FIFO empty (bit 1)
         tx_fifo_full             // TX FIFO full (bit 0)
@@ -181,7 +178,7 @@ module spi_controller #(
         .DATA_WIDTH(32),
         .FIFO_DEPTH(FIFO_DEPTH)
     ) tx_fifo (
-        .clk_i(fifo_clk_gated),
+        .clk_i(pclk_i),
         .reset_n_i(presetn_i),
         .wr_i(tx_fifo_wr),
         .rd_i(tx_fifo_rd),
@@ -196,11 +193,11 @@ module spi_controller #(
         .DATA_WIDTH(32),
         .FIFO_DEPTH(FIFO_DEPTH)
     ) rx_fifo (
-        .clk_i(fifo_clk_gated),
+        .clk_i(pclk_i),
         .reset_n_i(presetn_i),
         .wr_i(rx_fifo_wr_enabled),
         .rd_i(rx_fifo_rd),
-        .data_i({{(32-DATA_WIDTH){1'b0}}, spi_rx_data}),
+        .data_i(spi_rx_data),
         .data_o(rx_fifo_data),
         .full_o(rx_fifo_full),
         .empty_o(rx_fifo_empty),
@@ -208,28 +205,24 @@ module spi_controller #(
     );
     
     // Enhanced SPI Protocol Engine with additional control and power management
-    spi_protocol_engine #(
-        .DATA_WIDTH(DATA_WIDTH)
-    ) spi_engine (
-        .clk_i(spi_clk_gated),
+    spi_protocol_engine spi_engine (
+        .clk_i(pclk_i),
         .reset_n_i(presetn_i),
-        .enable_i(ctrl_reg[0]),                    // EN bit
-        .tx_enable_i(ctrl_reg[1]),                 // TX_EN bit
-        .rx_enable_i(ctrl_reg[2]),                 // RX_EN bit
-        .cs_enable_i(ctrl_reg[3]),                 // CS_EN bit
-        .loopback_i(ctrl_reg[5]),                  // LOOPBACK bit
-        .mode_i(mode_reg[1:0]),
-        .baud_div_i(baud_reg[15:0]),
+        .enable_i(ctrl_reg[0]),                    // EN bit: a word may start
+        .cpol_i(mode_reg[0]),                      // MODE.CPOL
+        .cpha_i(mode_reg[1]),                      // MODE.CPHA
+        .width_i(mode_reg[3:2]),                   // MODE.DATA_WIDTH: 00 = 8, 01 = 16, 1x = 32
+        .baud_div_i(baud_reg[15:0]),               // SCLK period in pclk cycles
         .cs_delay_i(mode_reg[15:8]),               // CS delay from mode register
-        .tx_data_i(tx_fifo_data[DATA_WIDTH-1:0]),
+        .cs_hold_i(cs_frame_q),                    // a chip-select frame is held open
+        .tx_data_i(tx_fifo_data),
         .tx_valid_i(!tx_fifo_empty && ctrl_reg[1]), // TX enabled and data available
-        .tx_ready_o(tx_fifo_rd),
+        .tx_ready_o(tx_fifo_rd),                   // the word starts: pop it
         .rx_data_o(spi_rx_data),
         .rx_valid_o(rx_fifo_wr),                   // RX valid
         .spi_clk_o(spi_clk_o),
         .spi_mosi_o(spi_mosi_o),
-        .spi_miso_i(ctrl_reg[5] ? spi_mosi_o : spi_miso_i), // Loopback support
-
+        .spi_miso_i(loopback_q ? spi_mosi_o : spi_miso_i), // Loopback, as set when the word started
         .busy_o(spi_busy),
         .done_o(spi_done)
     );
@@ -260,16 +253,63 @@ module spi_controller #(
     // FIFO overflow/underflow detection
     assign tx_fifo_overflow = tx_fifo_wr && tx_fifo_full;
     assign rx_fifo_underflow = rx_fifo_rd && rx_fifo_empty;
+
+    // STAT reports each error until software reads STAT; an error in the reading cycle stays set.
+    logic tx_ovf_sticky, rx_udf_sticky;
+    wire  stat_read = psel_i && penable_i && !pwrite_i && (paddr_i[7:0] == 8'h04);
+    always_ff @(posedge pclk_i or negedge presetn_i) begin
+        if (!presetn_i) begin
+            tx_ovf_sticky <= 1'b0;
+            rx_udf_sticky <= 1'b0;
+        end else begin
+            tx_ovf_sticky <= tx_fifo_overflow || (tx_ovf_sticky && !stat_read);
+            rx_udf_sticky <= rx_fifo_underflow || (rx_udf_sticky && !stat_read);
+        end
+    end
     
     // Power management logic
     assign power_down_mode = ctrl_reg[7];  // Power down bit
-    assign clock_gated = power_down_mode && !spi_busy && tx_fifo_empty && rx_fifo_empty;
-    assign spi_clk_gated = clock_gated ? 1'b0 : pclk_i;
-    assign fifo_clk_gated = pclk_i;  // FIFO clock should always be active for APB access
+    assign clock_gated = power_down_mode && !spi_busy && !cs_frame_q && tx_fifo_empty && rx_fifo_empty;
+    // Every register runs on pclk_i. A clock gate built from logic glitches and splits the design into
+    // two clock domains; clock_gated is the idle condition an integration-level clock-gate cell may use.
     
     // Multi-slave control logic
     assign slave_select = ctrl_reg[11:8];  // Slave select bits
-    assign cs_output = (spi_busy && ctrl_reg[3]) ? ~slave_select : 4'b1111;  // Active low CS
+    // Chip select, CS_HOLD and loopback are taken when a word starts. A word that completes with CS_HOLD
+    // set holds the chip-select frame open: chip select stays low and the next word continues the frame
+    // with the frame's mask (SS and CS_EN are taken only by a frame's first word). The frame ends after a
+    // word that completes with CS_HOLD clear, or, while no word is in progress or starting, when CTRL
+    // clears CS_HOLD or EN or MODE changes CPOL (SCLK must not move while chip select is low).
+    logic [3:0] cs_sel_q;
+    logic       cs_hold_q;
+    logic       cs_frame_q;
+    logic       loopback_q;
+    always_ff @(posedge pclk_i or negedge presetn_i) begin
+        if (!presetn_i) begin
+            cs_sel_q   <= 4'h0;
+            cs_hold_q  <= 1'b0;
+            loopback_q <= 1'b0;
+        end else if (tx_fifo_rd) begin
+            if (!cs_frame_q) begin
+                cs_sel_q <= ctrl_reg[3] ? slave_select : 4'h0;
+            end
+            cs_hold_q  <= ctrl_reg[4];
+            loopback_q <= ctrl_reg[5];
+        end
+    end
+    wire cs_release = cs_frame_q && !spi_busy && !tx_fifo_rd &&
+                      (!ctrl_reg[4] || !ctrl_reg[0] || (spi_clk_o != mode_reg[0]));
+    always_ff @(posedge pclk_i or negedge presetn_i) begin
+        if (!presetn_i) begin
+            cs_frame_q <= 1'b0;
+        end else if (spi_done) begin
+            cs_frame_q <= cs_hold_q;
+        end else if (cs_release) begin
+            cs_frame_q <= 1'b0;
+        end
+    end
+    wire cs_active = spi_busy || cs_frame_q;
+    assign cs_output = cs_active ? ~cs_sel_q : 4'b1111;  // Active low CS
     assign spi_csn_o = cs_output;
     
     // Advanced error recovery logic
